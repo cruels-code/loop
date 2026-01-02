@@ -1,0 +1,871 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Virtual Particle Fluctuation Simulation</title>
+    <style>
+        body {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            margin: 0;
+            background-color: #000000; /* Deep space vacuum */
+            font-family: 'Inter', sans-serif;
+            overflow: hidden;
+            color: #e0e0e0;
+        }
+        
+        #simulation-container {
+            position: relative;
+            text-align: center;
+            width: 100%;
+            height: 100%;
+            max-width: 1080px;
+            max-height: 1080px;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+        }
+
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+
+        #flash-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background-color: white;
+            opacity: 0;
+            pointer-events: none;
+            z-index: 9999;
+        }
+
+    </style>
+</head>
+<body>
+    <div id="simulation-container">
+        <div id="flash-overlay"></div>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.module.js",
+                "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.128.0/examples/jsm/"
+            }
+        }
+    </script>
+    
+    <!-- Particle Shader --><script type="x-shader/x-vertex" id="particleVertexShader">
+        varying vec2 vUv;
+        void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+    </script>
+    <script type="x-shader/x-fragment" id="particleFragmentShader">
+        uniform float iTime;
+        varying vec2 vUv;
+
+        void main() {
+            vec2 sunXY = vec2(0.5 + sin(iTime * 0.25) * 0.4, 0.5 + cos(iTime * 0.25) * 0.4);
+            vec2 moonXY = 1.0 - sunXY;
+            float dSun = sin(3.14 / (distance(sunXY, vUv) + 1.0)) * 10.0;
+            float dMoon = sin(2.00 / (distance(moonXY, vUv) + 1.0)) * 8.0;
+            vec4 sunColor = vec4(dSun, dSun * 0.7, 0.0, 1.0);
+            vec4 moonColor = vec4(dMoon * 0.7, dMoon * 0.7, dMoon, 1.0);
+            vec4 finalColor = sunColor + moonColor;
+            float alpha = clamp(finalColor.r + finalColor.g + finalColor.b, 0.0, 1.0);
+            
+            finalColor.rgb *= 0.7;
+            alpha *= 0.7;
+
+            gl_FragColor = vec4(finalColor.rgb, alpha);
+        }
+    </script>
+
+    <!-- Tilt-Shift Shader --><script type="x-shader/x-vertex" id="tiltShiftVertexShader">
+        varying vec2 vUv;
+        void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+        }
+    </script>
+    <script type="x-shader/x-fragment" id="tiltShiftFragmentShader">
+        uniform sampler2D tDiffuse;
+        uniform float focus;
+        uniform float blurriness;
+        uniform vec2 iResolution;
+        varying vec2 vUv;
+
+        void main() {
+            float blurAmount = pow(abs(vUv.y - focus), 1.5) * blurriness;
+            
+            if (blurAmount < 0.01) {
+                gl_FragColor = texture2D(tDiffuse, vUv);
+                return;
+            }
+
+            float weight[3];
+            weight[0] = 0.227027;
+            weight[1] = 0.316216;
+            weight[2] = 0.070270;
+
+            vec2 texelSize = 1.0 / iResolution;
+            vec2 tex_offset = texelSize * blurAmount;
+            
+            vec4 result = texture2D( tDiffuse, vUv ) * weight[0];
+
+            for(int i = 1; i < 3; ++i) {
+                result += texture2D( tDiffuse, vUv + vec2(0.0, float(i) * tex_offset.y) ) * weight[i];
+                result += texture2D( tDiffuse, vUv - vec2(0.0, float(i) * tex_offset.y) ) * weight[i];
+            }
+            
+            result.b += blurAmount * 0.05;
+            result.g -= blurAmount * 0.01;
+
+            gl_FragColor = result;
+        }
+    </script>
+
+    <!-- Chromatic Aberration Shader --><script type="x-shader/x-vertex" id="chromaticAberrationVertexShader">
+        varying vec2 vUv;
+        void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+        }
+    </script>
+    <script type="x-shader/x-fragment" id="chromaticAberrationFragmentShader">
+        uniform sampler2D tDiffuse;
+        uniform float amount;
+        varying vec2 vUv;
+
+        void main() {
+            vec2 offset = (vUv - 0.5) * amount;
+            vec4 color;
+            color.r = texture2D(tDiffuse, vUv - offset).r;
+            color.g = texture2D(tDiffuse, vUv).g;
+            color.b = texture2D(tDiffuse, vUv + offset).b;
+            color.a = 1.0;
+            gl_FragColor = color;
+        }
+    </script>
+
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+        import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+        import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+
+        // --- Simplex Noise for fog animation ---
+        const simplex = new (function(){const grad3=[new THREE.Vector3(1,1,0),new THREE.Vector3(-1,1,0),new THREE.Vector3(1,-1,0),new THREE.Vector3(-1,-1,0),new THREE.Vector3(1,0,1),new THREE.Vector3(-1,0,1),new THREE.Vector3(1,0,-1),new THREE.Vector3(-1,0,-1),new THREE.Vector3(0,1,1),new THREE.Vector3(0,-1,1),new THREE.Vector3(0,1,-1),new THREE.Vector3(0,-1,-1)];const p=[151,160,137,91,90,15,131,13,201,95,96,53,194,233,7,225,140,36,103,30,69,142,8,99,37,240,21,10,23,190,6,148,247,120,234,75,0,26,197,62,94,252,219,203,117,35,11,32,57,177,33,88,237,149,56,87,174,20,125,136,171,168,68,175,74,165,71,134,139,48,27,166,77,146,158,231,83,111,229,122,60,211,133,230,220,105,92,41,55,46,245,40,244,102,143,54,65,25,63,161,1,216,80,73,209,76,132,187,208,89,18,169,200,196,135,130,116,188,159,86,164,100,109,198,173,186,3,64,52,217,226,250,124,123,5,202,38,147,118,126,255,82,85,212,207,206,59,227,47,16,58,17,182,189,28,42,223,183,170,213,119,248,152,2,44,154,163,70,221,153,101,155,167,43,172,9,129,22,39,253,19,98,108,110,79,113,224,232,178,185,112,104,218,246,97,228,254,138,162,222,193,72,220,195,176,191,180,181,192];const perm=new Uint8Array(512);const permMod12=new Uint8Array(512);for(let i=0;i<512;i++){perm[i]=p[i&255];permMod12[i]=perm[i]%12}const G=1/2;this.noise3D=function(xin,yin,zin){let n0,n1,n2,n3;let s=(xin+yin+zin)*(1/3);let i=Math.floor(xin+s);let j=Math.floor(yin+s);let k=Math.floor(zin+s);let t=(i+j+k)*G;let X0=i-t;let Y0=j-t;let Z0=k-t;let x0=xin-X0;let y0=yin-Y0;let z0=zin-Z0;let i1,j1,k1,i2,j2,k2;if(x0>=y0){if(y0>=z0){i1=1;j1=0;k1=0;i2=1;j2=1;k2=0}else if(x0>=z0){i1=1;j1=0;k1=0;i2=1;j2=0;k2=1}else{i1=0;j1=0;k1=1;i2=1;j2=0;k2=1}}else{if(y0<z0){i1=0;j1=0;k1=1;i2=0;j2=1;k2=1}else if(x0<z0){i1=0;j1=1;k1=0;i2=0;j2=1;k2=1}else{i1=0;j1=1;k1=0;i2=1;j2=1;k2=0}}let x1=x0-i1+G;let y1=y0-j1+G;let z1=z0-k1+G;let x2=x0-i2+2*G;let y2=y0-j2+2*G;let z2=z0-k2+2*G;let x3=x0-1+3*G;let y3=y0-1+3*G;let z3=z0-1+3*G;let ii=i&255;let jj=j&255;let kk=k&255;let t0=0.6-x0*x0-y0*y0-z0*z0;if(t0<0)n0=0;else{t0*=t0;n0=t0*t0*new THREE.Vector3(x0,y0,z0).dot(grad3[permMod12[ii+perm[jj+perm[kk]]]])}let t1=0.6-x1*x1-y1*y1-z1*z1;if(t1<0)n1=0;else{t1*=t1;n1=t1*t1*new THREE.Vector3(x1,y1,z1).dot(grad3[permMod12[ii+i1+perm[jj+j1+perm[kk+k1]]]])}let t2=0.6-x2*x2-y2*y2-z2*z2;if(t2<0)n2=0;else{t2*=t2;n2=t2*t2*new THREE.Vector3(x2,y2,z2).dot(grad3[permMod12[ii+i2+perm[jj+j2+perm[kk+k2]]]])}let t3=0.6-x3*x3-y3*y3-z3*z3;if(t3<0)n3=0;else{t3*=t3;n3=t3*t3*new THREE.Vector3(x3,y3,z3).dot(grad3[permMod12[ii+1+perm[jj+1+perm[kk+1]]]])}return 32*(n0+n1+n2+n3)}})();
+
+        const container = document.getElementById('simulation-container');
+
+        let scene, camera, renderer, composer, bloomPass, tiltShiftPass, controls, chromaticAberrationPass;
+        const initialSpawnRadius = 750 / 2;
+        const PARTICLE_RADIUS = 4;
+        let particlePairs = [];
+        let activeFlashes = [];
+        let flashTexture;
+        let fogParticles;
+        const clock = new THREE.Clock();
+        
+        const maxFogParticles = 200000;
+        const initialFogCount = 200000;
+        let visibleFogCount = 0;
+        
+        let nextSpawnTime = 0;
+        const baseSpawnIntervalMin = 200;
+        const baseSpawnIntervalMax = 320;
+
+        let endSequenceActive = false;
+        let shakeStartTime = 0;
+        let flashTriggered = false;
+        let fogExplosionActive = false;
+        let endSequenceFade = false;
+
+        // --- New state for cinematic explosion ---
+        let explosionPhase = 'none'; // none -> implosion -> explosion
+        let explosionTime = 0;
+        let shockwave;
+        let shockwaveOffscreenTime = 0;
+        
+        // --- New state for initial fog spawn ---
+        let initialFogSpawnComplete = false;
+
+
+        // --- Optimization: Pre-declare objects for reuse in loops ---
+        const P_FOG_REUSABLE = new THREE.Vector3();
+        const NOISE_VEC_REUSABLE = new THREE.Vector3();
+        const FORCE_DIR_REUSABLE = new THREE.Vector3();
+        const COLOR_FOG_REUSABLE = new THREE.Color();
+        const ROTATION_AXIS_REUSABLE = new THREE.Vector3(0.2, 1, 0).normalize();
+        const TANGENTIAL_DIR_REUSABLE = new THREE.Vector3();
+
+
+        function init() {
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x000000);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = initialSpawnRadius * 2 * 0.63504; 
+            camera.position.y = 0;
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+
+            const maxWidth = 1080;
+            const maxHeight = 1080;
+            const initialWidth = Math.min(window.innerWidth, maxWidth);
+            const initialHeight = Math.min(window.innerHeight, maxHeight);
+            
+            camera.aspect = initialWidth / initialHeight;
+            camera.updateProjectionMatrix();
+
+            renderer.setSize(initialWidth, initialHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            container.appendChild(renderer.domElement);
+            
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.05;
+            controls.screenSpacePanning = false;
+            controls.enablePan = false;
+            controls.minDistance = 150;
+            controls.maxDistance = initialSpawnRadius * 3;
+
+
+            const ambientLight = new THREE.AmbientLight(0x404040, 2);
+            scene.add(ambientLight);
+            
+            flashTexture = createFlashTexture();
+            
+            // Post-processing setup
+            const renderScene = new RenderPass(scene, camera);
+
+            const TiltShiftShader = {
+                uniforms: {
+                    'tDiffuse': { value: null }, 'focus': { value: 0.5 },
+                    'blurriness': { value: 7.0 }, 'iResolution': { value: new THREE.Vector2(initialWidth, initialHeight) }
+                },
+                vertexShader: document.getElementById('tiltShiftVertexShader').textContent,
+                fragmentShader: document.getElementById('tiltShiftFragmentShader').textContent
+            };
+            tiltShiftPass = new ShaderPass(TiltShiftShader);
+            tiltShiftPass.enabled = true;
+
+            bloomPass = new UnrealBloomPass( new THREE.Vector2( initialWidth, initialHeight ), 1.5, 0.4, 0.85 );
+            bloomPass.threshold = 0.05;
+            bloomPass.strength = 2.0;
+            bloomPass.radius = 0.9;   
+
+            const ChromaticAberrationShader = {
+                uniforms: {
+                    'tDiffuse': { value: null },
+                    'amount': { value: 0.0 }
+                },
+                vertexShader: document.getElementById('chromaticAberrationVertexShader').textContent,
+                fragmentShader: document.getElementById('chromaticAberrationFragmentShader').textContent
+            };
+            chromaticAberrationPass = new ShaderPass(ChromaticAberrationShader);
+            chromaticAberrationPass.enabled = true;
+
+            composer = new EffectComposer( renderer );
+            composer.addPass( renderScene );
+            composer.addPass( tiltShiftPass );
+            composer.addPass( bloomPass );
+            composer.addPass( chromaticAberrationPass );
+
+            // Start the simulation
+            resetSimulationState();
+        }
+        
+        function createFlashTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 64; canvas.height = 64;
+            const context = canvas.getContext('2d');
+            const gradient = context.createRadialGradient(32, 32, 0, 32, 32, 32);
+            gradient.addColorStop(0, 'rgba(255,255,255,1)');
+            gradient.addColorStop(0.2, 'rgba(255,255,255,1)');
+            gradient.addColorStop(0.4, 'rgba(255,255,255,0.8)');
+            gradient.addColorStop(1, 'rgba(255,255,255,0)');
+            context.fillStyle = gradient;
+            context.fillRect(0, 0, 64, 64);
+            return new THREE.CanvasTexture(canvas);
+        }
+        
+        function createFog() {
+            if (fogParticles) {
+                scene.remove(fogParticles);
+                fogParticles.geometry.dispose();
+                fogParticles.material.dispose();
+            }
+            const fogGeometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(maxFogParticles * 3);
+            const colors = new Float32Array(maxFogParticles * 3);
+            const baseColor = new THREE.Color(0x1a2a3a);
+            
+            // Create particle data, but they won't be visible yet
+            const particleData = [];
+            for (let i = 0; i < maxFogParticles; i++) {
+                const p = getRandomPointInSphere(initialSpawnRadius);
+                particleData.push({p: p, dist: p.length()});
+            }
+            // Sort particles by distance from the center
+            particleData.sort((a,b) => a.dist - b.dist);
+
+            for (let i = 0; i < maxFogParticles; i++) {
+                const data = particleData[i];
+                positions[i * 3] = data.p.x; positions[i * 3 + 1] = data.p.y; positions[i * 3 + 2] = data.p.z;
+                colors[i * 3] = baseColor.r; colors[i * 3 + 1] = baseColor.g; colors[i * 3 + 2] = baseColor.b;
+            }
+
+            fogGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            fogGeometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            fogGeometry.setDrawRange(0, 0); // Start with 0 visible particles
+            const fogMaterial = new THREE.PointsMaterial({
+                size: 2.0, map: flashTexture, vertexColors: true,
+                transparent: true, opacity: 0.165, blending: THREE.AdditiveBlending,
+                depthWrite: false, sizeAttenuation: true
+            });
+            fogParticles = new THREE.Points(fogGeometry, fogMaterial);
+            scene.add(fogParticles);
+        }
+
+        const getRandom = (min, max) => Math.random() * (max - min) + min;
+
+        const getRandomPointInSphere = (radius) => {
+            const point = new THREE.Vector3(getRandom(-1,1),getRandom(-1,1),getRandom(-1,1)).normalize();
+            const r = radius * Math.cbrt(Math.random());
+            point.multiplyScalar(r);
+            return point;
+        };
+        
+        function createLightningLine(startVec, endVec) {
+            const segments = 5, displacement = 10, points = [];
+            points.push(startVec.clone());
+            const direction = new THREE.Vector3().subVectors(endVec, startVec);
+            const segmentLength = direction.length() / segments;
+            for (let i = 1; i < segments; i++) {
+                const prevPoint = points[points.length-1];
+                const segDir = new THREE.Vector3().subVectors(endVec, prevPoint).normalize();
+                const jitter = new THREE.Vector3((Math.random()-.5)*displacement,(Math.random()-.5)*displacement,(Math.random()-.5)*displacement);
+                points.push(prevPoint.clone().add(segDir.multiplyScalar(segmentLength).add(jitter)));
+            }
+            points.push(endVec.clone());
+            const geometry = new THREE.BufferGeometry().setFromPoints(points);
+            const material = new THREE.LineBasicMaterial({color:0xddeeff,linewidth:2,blending:THREE.AdditiveBlending,transparent:true,opacity:0.9});
+            return new THREE.Line(geometry, material);
+        }
+
+        function createShockwave() {
+            if (shockwave) scene.remove(shockwave);
+            const geometry = new THREE.TorusGeometry(10, 2, 16, 100);
+            const material = new THREE.MeshBasicMaterial({
+                color: 0xffffff,
+                transparent: true,
+                opacity: 0,
+                blending: THREE.AdditiveBlending,
+            });
+            shockwave = new THREE.Mesh(geometry, material);
+            shockwave.scale.set(0.1, 0.1, 0.1);
+            shockwave.rotation.x = Math.PI / 2;
+            scene.add(shockwave);
+        }
+
+        class Particle {
+            constructor() {
+                const geometry = new THREE.SphereGeometry(PARTICLE_RADIUS,32,32);
+                const uniforms = { iTime: { value: Math.random()*1000 } };
+                this.mesh = new THREE.Mesh(geometry, new THREE.ShaderMaterial({
+                    uniforms:uniforms,vertexShader:document.getElementById('particleVertexShader').textContent,
+                    fragmentShader:document.getElementById('particleFragmentShader').textContent,
+                    transparent:true,blending:THREE.AdditiveBlending,depthWrite:false
+                }));
+                this.velocity = new THREE.Vector3();
+                this.partner = null; this.lightning = null;
+                this.strobeCounter = Math.floor(Math.random()*20); 
+            }
+            update(elapsedTime, shrinkingRadius) {
+                if (!this.partner || !this.partner.mesh.parent) return;
+                this.mesh.material.uniforms.iTime.value = elapsedTime;
+                this.strobeCounter++;
+                const direction = new THREE.Vector3().subVectors(this.partner.mesh.position,this.mesh.position);
+                const distance = direction.length();
+                const acceleration = 3000 / (distance*distance+100);
+                direction.normalize();
+                this.velocity.add(direction.multiplyScalar(acceleration*.1));
+                const maxSpeed=70;
+                if (this.velocity.lengthSq()>maxSpeed*maxSpeed) this.velocity.normalize().multiplyScalar(maxSpeed);
+                this.mesh.position.add(this.velocity);
+                const vibrationIntensity=.8;
+                this.mesh.position.x += (Math.random()-.5)*vibrationIntensity;
+                this.mesh.position.y += (Math.random()-.5)*vibrationIntensity;
+                this.mesh.position.z += (Math.random()-.5)*vibrationIntensity;
+                const shouldShowLightning = distance < shrinkingRadius * 0.75;
+                if (this.lightning) {
+                    scene.remove(this.lightning); this.lightning.geometry.dispose();
+                    this.lightning.material.dispose(); this.lightning = null;
+                }
+                if (shouldShowLightning && (this.strobeCounter%10<3)) {
+                    this.lightning = createLightningLine(this.mesh.position,this.partner.mesh.position);
+                    scene.add(this.lightning);
+                }
+            }
+            destroy() {
+                if (this.mesh&&this.mesh.parent) scene.remove(this.mesh);
+                if (this.lightning&&this.lightning.parent) {
+                    scene.remove(this.lightning); this.lightning.geometry.dispose();
+                    this.lightning.material.dispose();
+                }
+                this.mesh.geometry.dispose(); this.mesh.material.dispose();
+            }
+        }
+        
+        function spawnPair(currentRadius) {
+            const particle = new Particle(), antiparticle = new Particle();
+            particle.partner = antiparticle; antiparticle.partner = particle;
+            const sphereRadius = currentRadius - PARTICLE_RADIUS * 10;
+            particle.mesh.position.copy(getRandomPointInSphere(sphereRadius));
+            let distance = 0;
+            const minSpawnDistance = currentRadius/1.5;
+            do {
+                antiparticle.mesh.position.copy(getRandomPointInSphere(sphereRadius));
+                distance = particle.mesh.position.distanceTo(antiparticle.mesh.position);
+            } while (distance < minSpawnDistance);
+            scene.add(particle.mesh); scene.add(antiparticle.mesh);
+            particlePairs.push({ p1: particle, p2: antiparticle });
+        }
+
+        function annihilate(pair, index) {
+            if (!pair.p1.mesh.parent || !pair.p2.mesh.parent) return;
+            const collisionPoint = new THREE.Vector3().addVectors(pair.p1.mesh.position,pair.p2.mesh.position).multiplyScalar(.5);
+            const flashParticles=100, positions=new Float32Array(flashParticles*3), velocities=[];
+            for (let i=0; i<flashParticles; i++) {
+                positions[i*3] = collisionPoint.x; positions[i*3+1] = collisionPoint.y; positions[i*3+2] = collisionPoint.z;
+                const vel = new THREE.Vector3(getRandom(-1,1),getRandom(-1,1),getRandom(-1,1)).normalize();
+                vel.multiplyScalar(getRandom(2,7)); velocities.push(vel);
+            }
+            const geometry=new THREE.BufferGeometry();
+            geometry.setAttribute('position',new THREE.BufferAttribute(positions,3));
+            const material = new THREE.PointsMaterial({color:0xffffff,map:flashTexture,size:4,blending:THREE.AdditiveBlending,transparent:true,depthWrite:false,opacity:1});
+            const flash = new THREE.Points(geometry,material);
+            flash.userData = {velocities:velocities, life:1, center:collisionPoint};
+            scene.add(flash); activeFlashes.push(flash);
+            pair.p1.destroy(); pair.p2.destroy();
+            particlePairs.splice(index,1);
+        }
+        
+        function updateFlashes() {
+             for (let i=activeFlashes.length-1; i>=0; i--) {
+                const flash=activeFlashes[i];
+                const fadeRate = endSequenceFade ? 0.2 : 0.025; // 8x faster fade during end sequence
+                flash.userData.life -= fadeRate;
+
+                if (flash.userData.life<=0) {
+                    scene.remove(flash); flash.geometry.dispose(); flash.material.dispose();
+                    activeFlashes.splice(i,1);
+                } else {
+                    flash.material.opacity = flash.userData.life;
+                    const positions = flash.geometry.attributes.position.array;
+                    for (let j=0; j<positions.length; j+=3) {
+                         positions[j] += flash.userData.velocities[j/3].x;
+                         positions[j+1] += flash.userData.velocities[j/3].y;
+                         positions[j+2] += flash.userData.velocities[j/3].z;
+                    }
+                    flash.geometry.attributes.position.needsUpdate = true;
+                }
+            }
+        }
+
+        function updateFog(elapsedTime, shrinkingRadius, delta) {
+            if (!fogParticles) return;
+            
+            const count = fogParticles.geometry.drawRange.count;
+            const positions = fogParticles.geometry.attributes.position.array;
+            const colors = fogParticles.geometry.attributes.color.array;
+
+            if (fogExplosionActive) {
+                explosionTime += delta;
+                const implosionDuration = 0.5;
+                const explosionDuration = 4.0;
+                
+                if (explosionPhase === 'implosion') {
+                    const implosionProgress = Math.min(explosionTime / implosionDuration, 1.0);
+                    const easedProgress = 1.0 - Math.pow(1.0 - implosionProgress, 3); // easeOutCubic
+
+                    for (let i = 0; i < count; i++) {
+                        const i3 = i * 3;
+                        P_FOG_REUSABLE.fromArray(positions, i3);
+                        // Move towards center
+                        P_FOG_REUSABLE.multiplyScalar(1.0 - (easedProgress * 0.1)); // a gentle pull
+                        P_FOG_REUSABLE.toArray(positions, i3);
+                        
+                        // Color shift to hot blue
+                        COLOR_FOG_REUSABLE.fromArray(colors, i3);
+                        COLOR_FOG_REUSABLE.lerp(new THREE.Color(0x88ccff), easedProgress * 0.1);
+                        COLOR_FOG_REUSABLE.toArray(colors, i3);
+                    }
+
+                    if (explosionTime >= implosionDuration) {
+                        explosionPhase = 'explosion';
+                        explosionTime = 0; // Reset timer for next phase
+                    }
+                } else if (explosionPhase === 'explosion') {
+                    const explosionProgress = Math.min(explosionTime / explosionDuration, 1.0);
+                    const explosionSpeed = 10.0 * (1.0 - Math.pow(explosionProgress, 2)); // Speed decreases over time
+                    
+                    // Shockwave animation
+                    if (shockwave && shockwave.material.opacity > 0) {
+                        const scale = 0.1 + explosionProgress * 50;
+                        shockwave.scale.set(scale, scale, scale);
+
+                        if (shockwaveOffscreenTime > 0) {
+                             if (explosionTime >= shockwaveOffscreenTime + 0.2) {
+                                shockwave.material.opacity = 0;
+                            }
+                        } else {
+                            shockwave.material.opacity = 1.0 - explosionProgress;
+
+                            const vFOV = camera.fov * Math.PI / 180;
+                            const distance = camera.position.distanceTo(scene.position);
+                            const visibleHeight = 2 * Math.tan(vFOV / 2) * distance;
+                            const visibleWidth = visibleHeight * camera.aspect;
+                            const maxVisibleRadius = Math.max(visibleWidth, visibleHeight) / 2;
+                            const shockwaveWorldRadius = shockwave.geometry.parameters.radius * scale;
+                            
+                            if (shockwaveWorldRadius > maxVisibleRadius) {
+                                shockwaveOffscreenTime = explosionTime;
+                            }
+                        }
+                    }
+
+                    for (let i = 0; i < count; i++) {
+                        const i3 = i * 3;
+                        P_FOG_REUSABLE.fromArray(positions, i3);
+                        
+                        // Rotational Burst Logic
+                        let radialDir = P_FOG_REUSABLE.clone().normalize();
+                        const noiseFactor = 0.15; // Reduced noise to better see the spiral
+                        radialDir.x += (Math.random() - 0.5) * noiseFactor;
+                        radialDir.y += (Math.random() - 0.5) * noiseFactor;
+                        radialDir.z += (Math.random() - 0.5) * noiseFactor;
+                        
+                        TANGENTIAL_DIR_REUSABLE.crossVectors(ROTATION_AXIS_REUSABLE, radialDir).normalize();
+                        const rotationStrength = 1.5;
+
+                        // Combine radial and tangential movement for a spiral path
+                        radialDir.add(TANGENTIAL_DIR_REUSABLE.multiplyScalar(rotationStrength)).normalize();
+                        
+                        P_FOG_REUSABLE.add(radialDir.multiplyScalar(explosionSpeed * delta * 50));
+                        P_FOG_REUSABLE.toArray(positions, i3);
+                        
+                        // Color shift from white hot -> orange -> red -> dim
+                        COLOR_FOG_REUSABLE.fromArray(colors, i3);
+                        const hotColor = new THREE.Color(0xffffff);
+                        const midColor = new THREE.Color(0xff8800);
+                        const endColor = new THREE.Color(0x220000);
+                        
+                        let targetColor;
+                        if (explosionProgress < 0.2) {
+                            targetColor = hotColor;
+                        } else if (explosionProgress < 0.6) {
+                            targetColor = hotColor.lerp(midColor, (explosionProgress - 0.2) / 0.4);
+                        } else {
+                            targetColor = midColor.lerp(endColor, (explosionProgress - 0.6) / 0.4);
+                        }
+                        COLOR_FOG_REUSABLE.lerp(targetColor, 0.2); // lerp for smoother transition
+                        COLOR_FOG_REUSABLE.toArray(colors, i3);
+                    }
+                }
+                fogParticles.geometry.attributes.position.needsUpdate = true;
+                fogParticles.geometry.attributes.color.needsUpdate = true;
+                return;
+            }
+
+            const time = elapsedTime * 0.05, noiseScale = 0.01, flowSpeed = 0.2;
+            const baseColor = new THREE.Color(0x1a2a3a);
+            const litColor = new THREE.Color(0xeeeeff);
+            const fadeFactor = 0.95;
+            const explosionForce = 8.0; 
+            const explosionRadius = 150; 
+
+            for (let i = 0; i < count; i++) {
+                const i3 = i * 3;
+                
+                colors[i3] = Math.max(baseColor.r, colors[i3] * fadeFactor);
+                colors[i3 + 1] = Math.max(baseColor.g, colors[i3 + 1] * fadeFactor);
+                colors[i3 + 2] = Math.max(baseColor.b, colors[i3 + 2] * fadeFactor);
+                
+                P_FOG_REUSABLE.fromArray(positions, i3);
+                
+                NOISE_VEC_REUSABLE.set(
+                    simplex.noise3D(P_FOG_REUSABLE.x * noiseScale, P_FOG_REUSABLE.y * noiseScale, time),
+                    simplex.noise3D(P_FOG_REUSABLE.y * noiseScale, P_FOG_REUSABLE.z * noiseScale, time),
+                    simplex.noise3D(P_FOG_REUSABLE.z * noiseScale, P_FOG_REUSABLE.x * noiseScale, time)
+                );
+                P_FOG_REUSABLE.add(NOISE_VEC_REUSABLE.multiplyScalar(flowSpeed));
+
+                activeFlashes.forEach(flash => {
+                    const flashCenter = flash.userData.center;
+                    const dist = P_FOG_REUSABLE.distanceTo(flashCenter);
+                    
+                    if (dist > 0 && dist < explosionRadius) {
+                        const forceFalloff = 1 - (dist / explosionRadius);
+                        
+                        FORCE_DIR_REUSABLE.subVectors(P_FOG_REUSABLE, flashCenter).normalize();
+                        const forceMagnitude = explosionForce * flash.userData.life * forceFalloff;
+                        P_FOG_REUSABLE.add(FORCE_DIR_REUSABLE.multiplyScalar(forceMagnitude));
+
+                        const flashIntensity = flash.userData.life;
+                        const illumination = Math.pow(forceFalloff, 2) * flashIntensity;
+                        if (illumination > 0) {
+                            COLOR_FOG_REUSABLE.fromArray(colors, i3);
+                            COLOR_FOG_REUSABLE.lerp(litColor, illumination);
+                            COLOR_FOG_REUSABLE.toArray(colors, i3);
+                        }
+                    }
+                });
+
+                if (P_FOG_REUSABLE.length() > shrinkingRadius) {
+                    P_FOG_REUSABLE.negate().multiplyScalar(0.99);
+                }
+                
+                P_FOG_REUSABLE.toArray(positions, i3);
+            }
+
+            fogParticles.geometry.attributes.position.needsUpdate = true;
+            fogParticles.geometry.attributes.color.needsUpdate = true;
+        }
+
+        function checkPairs(elapsedTime, shrinkingRadius) {
+            for (let i = particlePairs.length - 1; i >= 0; i--) {
+                const pair = particlePairs[i];
+                pair.p1.update(elapsedTime, shrinkingRadius);
+                pair.p2.update(elapsedTime, shrinkingRadius);
+                const distance = pair.p1.mesh.position.distanceTo(pair.p2.mesh.position);
+                if (distance < PARTICLE_RADIUS * 2) annihilate(pair, i);
+            }
+        }
+        
+        function clearSceneObjects() {
+            [...particlePairs].forEach(p => { p.p1.destroy(); p.p2.destroy(); });
+            particlePairs = [];
+            [...activeFlashes].forEach(f => {
+                if (f.parent) scene.remove(f);
+                f.geometry.dispose(); f.material.dispose();
+            });
+            activeFlashes = [];
+            if (fogParticles) {
+                scene.remove(fogParticles);
+                fogParticles.geometry.dispose();
+                fogParticles.material.dispose();
+                fogParticles = null;
+            }
+        }
+        
+        function clearPairsAndFlashes() {
+             [...particlePairs].forEach(p => { p.p1.destroy(); p.p2.destroy(); });
+            particlePairs = [];
+            [...activeFlashes].forEach(f => {
+                if (f.parent) scene.remove(f);
+                f.geometry.dispose(); f.material.dispose();
+            });
+            activeFlashes = [];
+        }
+
+        function resetSimulationState() {
+            clearSceneObjects();
+            createFog();
+            visibleFogCount = 0;
+            initialFogSpawnComplete = false;
+            
+            clock.stop();
+            clock.start();
+            nextSpawnTime = 0;
+
+            endSequenceActive = false;
+            flashTriggered = false;
+            fogExplosionActive = false;
+            endSequenceFade = false;
+
+            // Reset explosion state
+            explosionPhase = 'none';
+            explosionTime = 0;
+            shockwaveOffscreenTime = 0;
+            if (shockwave) {
+                scene.remove(shockwave);
+                shockwave.geometry.dispose();
+                shockwave.material.dispose();
+                shockwave = null;
+            }
+
+
+            if (controls) {
+                camera.position.set(0, 0, initialSpawnRadius * 2 * 0.63504);
+                controls.target.set(0, 0, 0);
+                controls.enabled = true;
+                controls.update();
+            }
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const delta = clock.getDelta();
+            const elapsedTime = clock.getElapsedTime();
+
+            // --- Initial Fog Spawning ---
+            if (!initialFogSpawnComplete) {
+                const fogSpawnRate = initialFogCount / 2.0; // Spawn over 2 seconds
+                visibleFogCount += fogSpawnRate * delta;
+
+                if (visibleFogCount >= initialFogCount) {
+                    visibleFogCount = initialFogCount;
+                    initialFogSpawnComplete = true;
+                    // Set the first particle spawn time to be right after this
+                    nextSpawnTime = elapsedTime + getRandom(baseSpawnIntervalMin, baseSpawnIntervalMax) / 1000;
+                }
+
+                if (fogParticles) {
+                    fogParticles.geometry.setDrawRange(0, Math.floor(visibleFogCount));
+                }
+            }
+
+
+            // --- Camera Motion ---
+            if (!endSequenceActive) {
+                controls.update();
+            }
+            
+            // --- Simulation Logic ---
+            let shrinkingRadius;
+            if (endSequenceActive && elapsedTime >= shakeStartTime + 4.0) { // START a 3-second crush
+                const crushStartTime = shakeStartTime + 4.0;
+                const timeIntoCrush = elapsedTime - crushStartTime;
+                const crushDuration = 3.0;
+                const crushProgress = Math.min(timeIntoCrush / crushDuration, 1.0);
+                const easedProgress = crushProgress * crushProgress; // easeInQuad for acceleration
+                const radiusBeforeCrush = initialSpawnRadius * Math.pow(0.5, crushStartTime / 60.0);
+                shrinkingRadius = Math.max(0, radiusBeforeCrush * (1.0 - easedProgress));
+            } else {
+                 shrinkingRadius = initialSpawnRadius * Math.pow(0.5, elapsedTime / 60.0);
+            }
+
+            if (elapsedTime > 80 && !endSequenceActive) {
+                endSequenceActive = true;
+                shakeStartTime = elapsedTime;
+            }
+            
+            if (initialFogSpawnComplete && !endSequenceActive) {
+                if (elapsedTime > nextSpawnTime) {
+                    spawnPair(shrinkingRadius);
+                    const doublingPeriod = 60;
+                    const mult = Math.pow(2, -elapsedTime / doublingPeriod);
+                    const min = baseSpawnIntervalMin * mult;
+                    const max = baseSpawnIntervalMax * mult;
+                    nextSpawnTime = elapsedTime + getRandom(min, max) / 1000;
+                }
+            }
+
+            // --- Handle the End Sequence ---
+            if (endSequenceActive) {
+                const timeIntoEnd = elapsedTime - shakeStartTime;
+                if (timeIntoEnd >= 0 && timeIntoEnd < 7) {
+                    controls.enabled = false; // Disable controls during violent shake
+                    const violentShakeIntensity = (timeIntoEnd / 7.0) * 10.0;
+                    camera.position.x += (Math.random() - 0.5) * violentShakeIntensity;
+                    camera.position.y += (Math.random() - 0.5) * violentShakeIntensity;
+                    camera.position.z += (Math.random() - 0.5) * violentShakeIntensity;
+                    
+                    endSequenceFade = true;
+
+                } else if (timeIntoEnd >= 7 && !flashTriggered) {
+                    flashTriggered = true; 
+                    endSequenceFade = false; 
+
+                    // --- Pre-Shockwave Flash ---
+                    const flashOverlay = document.getElementById('flash-overlay');
+                    flashOverlay.style.transition = 'none';
+                    flashOverlay.style.opacity = 1;
+                    setTimeout(() => {
+                        flashOverlay.style.transition = 'opacity 0.5s ease-out';
+                        flashOverlay.style.opacity = 0;
+                    }, 50);
+
+                    clearPairsAndFlashes();
+                    
+                    // --- Start the new cinematic explosion ---
+                    fogExplosionActive = true;
+                    explosionPhase = 'implosion';
+                    explosionTime = 0;
+                    shockwaveOffscreenTime = 0;
+                    createShockwave();
+
+                    // Reset after the new, longer explosion sequence
+                    setTimeout(() => {
+                        resetSimulationState();
+                    }, 5000); 
+                }
+            }
+
+            // --- Animate Post-Processing Effects ---
+            if (chromaticAberrationPass) {
+                if (explosionPhase === 'implosion') {
+                    const implosionProgress = Math.min(explosionTime / 0.5, 1.0);
+                    chromaticAberrationPass.uniforms.amount.value = implosionProgress * 0.01;
+                } else if (explosionPhase === 'explosion') {
+                    const explosionProgress = Math.min(explosionTime / 4.0, 1.0);
+                    // peak at start of explosion, then fade
+                    chromaticAberrationPass.uniforms.amount.value = (1.0 - Math.pow(explosionProgress, 3)) * 0.05;
+                } else {
+                    chromaticAberrationPass.uniforms.amount.value = 0.0;
+                }
+            }
+            
+            // --- Update Objects ---
+            if (!flashTriggered) {
+                 checkPairs(elapsedTime, shrinkingRadius);
+                 updateFlashes();
+            }
+
+            updateFog(elapsedTime, shrinkingRadius, delta);
+            
+            composer.render();
+        }
+        
+        function onWindowResize() {
+            const maxWidth = 1080;
+            const maxHeight = 1080;
+            const newWidth = Math.min(window.innerWidth, maxWidth);
+            const newHeight = Math.min(window.innerHeight, maxHeight);
+
+            camera.aspect = newWidth / newHeight;
+            camera.updateProjectionMatrix();
+
+            renderer.setSize(newWidth, newHeight);
+            composer.setSize(newWidth, newHeight);
+            
+            if(tiltShiftPass) tiltShiftPass.uniforms.iResolution.value.set(newWidth, newHeight);
+        }
+        
+        window.addEventListener('resize', onWindowResize, false);
+
+        init();
+        animate();
+    </script>
+</body>
+</html>
+
+
+
